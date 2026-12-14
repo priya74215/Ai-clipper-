@@ -123,7 +123,7 @@ async def create_clip(
 
     finally:
         await video.close()
-        @app.post("/auto-clip")
+@app.post("/auto-clip")
 async def automatic_clips(
     video: UploadFile = File(...),
     video_format: str = Form("9:16"),
