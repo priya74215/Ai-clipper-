@@ -5,61 +5,112 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>AI Clipper</title>
+
 <style>
 *{box-sizing:border-box}
 body{
- margin:0;background:#0b1020;color:white;
- font-family:Arial,sans-serif;padding:20px;
+ margin:0;
+ background:#0b1020;
+ color:white;
+ font-family:Arial,sans-serif;
+ padding:20px;
 }
 header{text-align:center;padding:25px 0}
 .logo{font-size:30px;font-weight:bold;color:#8b7cff}
 header p{color:#aab2ca}
 .card{
- max-width:520px;margin:20px auto;
- background:#151d32;padding:22px;
- border:1px solid #293451;border-radius:18px;
+ max-width:520px;
+ margin:20px auto;
+ background:#151d32;
+ padding:22px;
+ border:1px solid #293451;
+ border-radius:18px;
 }
 h2{font-size:21px}
-label{display:block;margin:16px 0 8px;color:#cbd3e8}
+label{
+ display:block;
+ margin:16px 0 8px;
+ color:#cbd3e8;
+}
 input,select{
- width:100%;padding:14px;border-radius:9px;
- border:1px solid #35415f;background:#0b1020;
- color:white;font-size:15px;
+ width:100%;
+ padding:14px;
+ border-radius:9px;
+ border:1px solid #35415f;
+ background:#0b1020;
+ color:white;
+ font-size:15px;
+}
+input[type="radio"]{
+ width:auto;
+ margin-right:8px;
+}
+input[type="file"]{
+ padding:10px;
 }
 button{
- width:100%;padding:14px;margin-top:15px;
- border:0;border-radius:9px;
- background:#7965ff;color:white;
- font-size:16px;font-weight:bold;
+ width:100%;
+ padding:14px;
+ margin-top:15px;
+ border:0;
+ border-radius:9px;
+ background:#7965ff;
+ color:white;
+ font-size:16px;
+ font-weight:bold;
 }
 button:active{opacity:.8}
 .option{
- background:#202b45;padding:15px;
- margin-top:12px;border-radius:10px;
+ background:#202b45;
+ padding:15px;
+ margin-top:12px;
+ border-radius:10px;
 }
 .small{color:#9ca9c8;font-size:13px}
-#message{color:#9bffbd;margin-top:15px}
-footer{text-align:center;color:#8993ad;font-size:12px;margin:30px}
+#message{
+ color:#9bffbd;
+ margin-top:15px;
+ overflow-wrap:anywhere;
+}
+footer{
+ text-align:center;
+ color:#8993ad;
+ font-size:12px;
+ margin:30px;
+}
 </style>
 </head>
+
 <body>
+
 <header>
  <div class="logo">✂ AI CLIPPER</div>
  <p>Turn long videos into short clips</p>
 </header>
 
 <div class="card">
+
  <h2>🎬 Create Your Clips</h2>
+
  <label>YouTube Video Link</label>
  <input id="video" type="url"
  placeholder="Paste your YouTube link">
+
+ <label>OR Upload Your Video</label>
+ <input id="upload" type="file" accept="video/*">
+
+ <p class="small">
+ Upload a video you own or have permission to edit.
+ </p>
 
  <div class="option">
   <label>
    <input type="radio" name="mode" value="AI" checked>
    AI Automatic Clipping
   </label>
-  <p class="small">Find interesting moments automatically.</p>
+  <p class="small">
+   Find interesting moments automatically.
+  </p>
  </div>
 
  <div class="option">
@@ -67,7 +118,10 @@ footer{text-align:center;color:#8993ad;font-size:12px;margin:30px}
    <input type="radio" name="mode" value="Manual">
    Manual Clipping
   </label>
-  <p class="small">Choose your own start and end time.</p>
+
+  <p class="small">
+   Choose your own start and end time.
+  </p>
 
   <label>Start Time (seconds)</label>
   <input id="start" type="number" min="0" placeholder="0">
@@ -84,39 +138,73 @@ footer{text-align:center;color:#8993ad;font-size:12px;margin:30px}
  </select>
 
  <button onclick="createClip()">Create Clips</button>
+
  <div id="message"></div>
+
 </div>
 
 <footer>AI CLIPPER • Your Video Editing Studio</footer>
 
 <script>
 function createClip(){
- const url=document.getElementById('video').value.trim();
- const mode=document.querySelector('input[name="mode"]:checked').value;
- const message=document.getElementById('message');
 
- if(!url){
-  message.textContent="Please enter a video link.";
+ const url = document.getElementById('video').value.trim();
+ const file = document.getElementById('upload').files[0];
+ const mode = document.querySelector('input[name="mode"]:checked').value;
+ const format = document.getElementById('format').value;
+ const message = document.getElementById('message');
+
+ if(!url && !file){
+  message.textContent = "Please enter a YouTube link or upload a video.";
   return;
  }
 
- if(!/^https?:\/\/(www\.)?(youtube\.com|youtu\.be)\//i.test(url)){
-  message.textContent="Please enter a valid YouTube link.";
+ if(url && file){
+  message.textContent = "Please use only one video source at a time.";
   return;
  }
 
- if(mode==="Manual"){
-  const start=Number(document.getElementById('start').value);
-  const end=Number(document.getElementById('end').value);
-  if(!Number.isFinite(start)||!Number.isFinite(end)||start<0||end<=start){
-   message.textContent="Please enter valid start and end times.";
+ if(url && !/^https?:\/\/(www\.)?(youtube\.com|youtu\.be)\//i.test(url)){
+  message.textContent = "Please enter a valid YouTube link.";
+  return;
+ }
+
+ if(file && !file.type.startsWith("video/")){
+  message.textContent = "Please select a valid video file.";
+  return;
+ }
+
+ if(file && file.size > 500 * 1024 * 1024){
+  message.textContent = "Video size must be under 500 MB.";
+  return;
+ }
+
+ if(mode === "Manual"){
+  const start = Number(document.getElementById('start').value);
+  const end = Number(document.getElementById('end').value);
+
+  if(
+   document.getElementById('start').value === "" ||
+   document.getElementById('end').value === "" ||
+   !Number.isFinite(start) ||
+   !Number.isFinite(end) ||
+   start < 0 ||
+   end <= start
+  ){
+   message.textContent = "Please enter valid start and end times.";
    return;
   }
  }
 
- message.textContent=
- "Your settings are ready! Video processing backend will be connected in the next step.";
+ const source = file ? file.name : url;
+
+ message.textContent =
+ "Input verified! Video: " + source +
+ " | Mode: " + mode +
+ " | Format: " + format +
+ ". Video processing will be connected in the next step.";
 }
 </script>
+
 </body>
 </html>
