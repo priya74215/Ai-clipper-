@@ -117,11 +117,11 @@ def create_clip(
             detail="Video processing timed out."
         )
 
-        except Exception:
+            except Exception:
         shutil.rmtree(temp_dir, ignore_errors=True)
         raise
     finally:
-        video.close() 
+        video.close()
         
 @app.post("/auto-clip")
 def automatic_clips(
