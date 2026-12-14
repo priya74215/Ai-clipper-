@@ -3,13 +3,16 @@ import os
 import shutil
 import tempfile
 import subprocess
+import zipfile
+import array
+import statistics
 
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from starlette.background import BackgroundTask
 
-app = FastAPI(title="AI Clipper API")
+app = FastAPI(title="AI Clipper API", version="2.0.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -18,12 +21,113 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+MAX_UPLOAD_SIZE = 500 * 1024 * 1024
+MAX_VIDEO_DURATION = 1200
+VIDEO_FORMATS = {
+    "9:16": "scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280",
+    "16:9": "scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720",
+    "1:1": "scale=1080:1080:force_original_aspect_ratio=increase,crop=1080:1080",
+}
+
+
+def run_command(command, timeout=900):
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=timeout
+        )
+    except subprocess.TimeoutExpired:
+        raise HTTPException(
+            status_code=504,
+            detail="Video processing timed out."
+        )
+
+    return result
+
+
+def save_upload(video, path):
+    with open(path, "wb") as output:
+        shutil.copyfileobj(video.file, output)
+
+    size = os.path.getsize(path)
+
+    if size == 0:
+        raise HTTPException(status_code=400, detail="Empty video file.")
+
+    if size > MAX_UPLOAD_SIZE:
+        raise HTTPException(
+            status_code=413,
+            detail="Video must be under 500 MB."
+        )
+
+
+def get_duration(path):
+    result = run_command([
+        "ffprobe",
+        "-v", "error",
+        "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        path
+    ], timeout=30)
+
+    if result.returncode != 0:
+        raise HTTPException(
+            status_code=400,
+            detail="Could not read video."
+        )
+
+    try:
+        duration = float(result.stdout.strip())
+    except (ValueError, TypeError):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid video duration."
+        )
+
+    if duration <= 0:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid video duration."
+        )
+
+    return duration
+
+
+def create_video(input_path, output_path, start, length, video_format):
+    result = run_command([
+        "ffmpeg",
+        "-y",
+        "-ss", str(start),
+        "-i", input_path,
+        "-t", str(length),
+        "-vf", VIDEO_FORMATS[video_format],
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-crf", "23",
+        "-c:a", "aac",
+        "-movflags", "+faststart",
+        "-pix_fmt", "yuv420p",
+        "-threads", "2",
+        output_path
+    ], timeout=900)
+
+    if result.returncode != 0 or not os.path.isfile(output_path):
+        raise HTTPException(
+            status_code=500,
+            detail="Video processing failed. Try another video."
+        )
+
+
 @app.get("/")
 def home():
     return {
         "service": "AI Clipper",
-        "status": "running"
+        "status": "running",
+        "version": "2.0.0"
     }
+
 
 @app.get("/health")
 def health():
@@ -38,182 +142,194 @@ def create_clip(
     end: float = Form(60),
     video_format: str = Form("9:16")
 ):
-    if mode != "Manual":
-        raise HTTPException(
-            status_code=501,
-            detail="AI clipping is not available yet. Please use Manual mode."
-        )
-
-    if not video.content_type or not video.content_type.startswith("video/"):
-        raise HTTPException(status_code=400, detail="Invalid video file.")
-
-    if start < 0 or end <= start:
-        raise HTTPException(status_code=400, detail="Invalid start or end time.")
-
-    formats = {
-        "9:16": "scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280",
-        "16:9": "scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720",
-        "1:1": "scale=1080:1080:force_original_aspect_ratio=increase,crop=1080:1080"
-    }
-
-    if video_format not in formats:
-        raise HTTPException(status_code=400, detail="Invalid video format.")
-
-    temp_dir = tempfile.mkdtemp(prefix="clip_")
-    input_path = os.path.join(temp_dir, "input_video")
-    output_path = os.path.join(temp_dir, "clip.mp4")
+    temp_dir = None
 
     try:
-        with open(input_path, "wb") as output_file:
-            shutil.copyfileobj(video.file, output_file)
-
-        if os.path.getsize(input_path) > 500 * 1024 * 1024:
+        if mode != "Manual":
             raise HTTPException(
-                status_code=413,
-                detail="Video must be under 500 MB."
+                status_code=501,
+                detail="Use Manual mode. Automatic mode has a separate endpoint."
             )
 
-        command = [
-            "ffmpeg",
-            "-y",
-            "-ss", str(start),
-            "-i", input_path,
-            "-t", str(end - start),
-            "-vf", formats[video_format],
-            "-c:v", "libx264",
-            "-preset", "veryfast",
-            "-crf", "23",
-            "-c:a", "aac",
-            "-movflags", "+faststart",
-            output_path
-        ]
+        if not video.content_type or not video.content_type.startswith("video/"):
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid video file."
+            )
 
-        result = subprocess.run(
-            command,
-            capture_output=True,
-            text=True,
-            timeout=900
+        if video_format not in VIDEO_FORMATS:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid video format."
+            )
+
+        if start < 0 or end <= start:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid start or end time."
+            )
+
+        temp_dir = tempfile.mkdtemp(prefix="clip_")
+        input_path = os.path.join(temp_dir, "input_video")
+        output_path = os.path.join(temp_dir, "AI_Clip.mp4")
+
+        save_upload(video, input_path)
+
+        duration = get_duration(input_path)
+
+        if end > duration:
+            raise HTTPException(
+                status_code=400,
+                detail="End time exceeds video duration."
+            )
+
+        create_video(
+            input_path,
+            output_path,
+            start,
+            end - start,
+            video_format
         )
 
-        if result.returncode != 0 or not os.path.exists(output_path):
-            raise HTTPException(
-                status_code=500,
-                detail="Video processing failed. Try another video."
-            )
-
-        return FileResponse(
+        response = FileResponse(
             output_path,
             media_type="video/mp4",
             filename="AI_Clip.mp4",
             background=BackgroundTask(
-                shutil.rmtree, temp_dir, ignore_errors=True
+                shutil.rmtree,
+                temp_dir,
+                ignore_errors=True
             )
         )
 
-    except subprocess.TimeoutExpired:
-        shutil.rmtree(temp_dir, ignore_errors=True)
-        raise HTTPException(
-            status_code=504,
-            detail="Video processing timed out."
-except Exception:
-        shutil.rmtree(temp_dir, ignore_errors=True)
+        temp_dir = None
+        return response
+
+    except HTTPException:
         raise
+    except Exception:
+        raise HTTPException(
+            status_code=500,
+            detail="Manual clipping failed."
+        )
     finally:
-        video.close()
-        
+        video.file.close()
+        if temp_dir:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+
 @app.post("/auto-clip")
 def automatic_clips(
     video: UploadFile = File(...),
     video_format: str = Form("9:16"),
     clip_count: int = Form(5)
 ):
-    if not video.content_type or not video.content_type.startswith("video/"):
-        raise HTTPException(status_code=400, detail="Invalid video file.")
-
-    if video_format not in ["9:16", "16:9", "1:1"]:
-        raise HTTPException(status_code=400, detail="Invalid video format.")
-
-    if clip_count < 1 or clip_count > 10:
-        raise HTTPException(status_code=400, detail="Choose 1 to 10 clips.")
-
-    temp_dir = tempfile.mkdtemp(prefix="auto_clip_")
-    clips_dir = os.path.join(temp_dir, "clips")
-    os.makedirs(clips_dir)
-
-    input_path = os.path.join(temp_dir, "input_video.mp4")
-    output_path = os.path.join(temp_dir, "highlights.zip")
+    temp_dir = None
 
     try:
-        with open(input_path, "wb") as f:
-            shutil.copyfileobj(video.file, f)
+        if not video.content_type or not video.content_type.startswith("video/"):
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid video file."
+            )
 
-        if os.path.getsize(input_path) > 500 * 1024 * 1024:
-            raise HTTPException(status_code=413, detail="Video must be under 500 MB.")
+        if video_format not in VIDEO_FORMATS:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid video format."
+            )
 
-        probe = subprocess.run(
-            ["ffprobe", "-v", "error", "-show_entries",
-             "format=duration", "-of",
-             "default=noprint_wrappers=1:nokey=1", input_path],
-            capture_output=True, text=True, timeout=30
-        )
+        if clip_count < 1 or clip_count > 10:
+            raise HTTPException(
+                status_code=400,
+                detail="Choose 1 to 10 clips."
+            )
 
-        if probe.returncode != 0:
-            raise HTTPException(status_code=400, detail="Could not read video.")
+        temp_dir = tempfile.mkdtemp(prefix="auto_clip_")
+        input_path = os.path.join(temp_dir, "input_video.mp4")
+        clips_dir = os.path.join(temp_dir, "clips")
+        output_path = os.path.join(temp_dir, "AI_Highlights.zip")
 
-        try:
-            duration = float(probe.stdout.strip())
-        except ValueError:
-            raise HTTPException(status_code=400, detail="Invalid video duration.")
+        os.makedirs(clips_dir)
+
+        save_upload(video, input_path)
+        duration = get_duration(input_path)
 
         if duration < 12:
-            raise HTTPException(status_code=400, detail="Video must be at least 12 seconds long.")
+            raise HTTPException(
+                status_code=400,
+                detail="Video must be at least 12 seconds long."
+            )
 
-        if duration > 1200:
-            raise HTTPException(status_code=400, detail="Video must be 20 minutes or less.")
+        if duration > MAX_VIDEO_DURATION:
+            raise HTTPException(
+                status_code=400,
+                detail="Video must be 20 minutes or less."
+            )
 
-        sample = subprocess.run(
-            ["ffmpeg", "-v", "error", "-i", input_path,
-             "-vn", "-ac", "1", "-ar", "8000",
-             "-f", "s16le", "pipe:1"],
-            capture_output=True, timeout=180
+        audio_result = subprocess.run(
+            [
+                "ffmpeg",
+                "-v", "error",
+                "-i", input_path,
+                "-vn",
+                "-ac", "1",
+                "-ar", "8000",
+                "-f", "s16le",
+                "pipe:1"
+            ],
+            capture_output=True,
+            timeout=180
         )
 
-        if sample.returncode != 0 or not sample.stdout:
-            raise HTTPException(status_code=400, detail="Audio analysis failed. Video needs an audio track.")
-
-        import array
-        import statistics
+        if audio_result.returncode != 0 or not audio_result.stdout:
+            raise HTTPException(
+                status_code=400,
+                detail="Audio analysis failed. A video with audio is required."
+            )
 
         audio = array.array("h")
-        audio.frombytes(sample.stdout[:len(sample.stdout) - len(sample.stdout) % 2])
+        raw_audio = audio_result.stdout
+        audio.frombytes(raw_audio[:len(raw_audio) - len(raw_audio) % 2])
 
         window = 8000 * 3
         scores = []
 
-        for pos in range(0, len(audio) - window + 1, window):
-            chunk = audio[pos:pos + window]
+        for position in range(0, len(audio) - window + 1, window):
+            chunk = audio[position:position + window]
+
             if chunk:
-                scores.append((
-                    pos / 8000,
-                    sum(abs(x) for x in chunk) / len(chunk)
-                ))
+                score = sum(abs(value) for value in chunk) / len(chunk)
+                scores.append((position / 8000, score))
 
         if not scores:
-            raise HTTPException(status_code=400, detail="Could not analyze audio.")
+            raise HTTPException(
+                status_code=400,
+                detail="Could not analyze audio."
+            )
 
         average = statistics.mean(score for _, score in scores)
-        ranked = sorted(scores, key=lambda x: x[1], reverse=True)
+        ranked = sorted(scores, key=lambda item: item[1], reverse=True)
 
-        selected = []
         clip_length = min(30, duration)
+        selected = []
 
         for moment, score in ranked:
             if score < average * 1.2:
                 continue
 
-            start = max(0, min(moment + 1.5 - clip_length / 2, duration - clip_length))
+            start = max(
+                0,
+                min(
+                    moment + 1.5 - clip_length / 2,
+                    duration - clip_length
+                )
+            )
 
-            if all(abs(start - old) >= clip_length for old in selected):
+            if all(
+                abs(start - previous) >= clip_length
+                for previous in selected
+            ):
                 selected.append(start)
 
             if len(selected) >= clip_count:
@@ -222,49 +338,57 @@ def automatic_clips(
         if not selected:
             selected = [max(0, (duration - clip_length) / 2)]
 
-        formats = {
-            "9:16": "scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280",
-            "16:9": "scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720",
-            "1:1": "scale=1080:1080:force_original_aspect_ratio=increase,crop=1080:1080"
-        }
-
         for index, start in enumerate(selected, 1):
-            output = os.path.join(clips_dir, f"clip_{index}.mp4")
-
-            result = subprocess.run(
-                ["ffmpeg", "-y", "-ss", str(start), "-i", input_path,
-                 "-t", str(clip_length), "-vf", formats[video_format],
-                 "-c:v", "libx264", "-preset", "veryfast",
-                 "-crf", "23", "-c:a", "aac", output],
-                capture_output=True, text=True, timeout=300
+            output = os.path.join(
+                clips_dir,
+                f"clip_{index}.mp4"
             )
 
-            if result.returncode != 0:
-                raise HTTPException(status_code=500, detail="Could not create a highlight clip.")
+            create_video(
+                input_path,
+                output,
+                start,
+                clip_length,
+                video_format
+            )
 
-        shutil.make_archive(
-            os.path.join(temp_dir, "highlights"),
-            "zip",
-            clips_dir
-        )
+        with zipfile.ZipFile(
+            output_path,
+            "w",
+            compression=zipfile.ZIP_DEFLATED
+        ) as archive:
+            for filename in sorted(os.listdir(clips_dir)):
+                full_path = os.path.join(clips_dir, filename)
+                archive.write(full_path, arcname=filename)
 
-        return FileResponse(
+        response = FileResponse(
             output_path,
             media_type="application/zip",
             filename="AI_Highlights.zip",
-            background=BackgroundTask(shutil.rmtree, temp_dir, ignore_errors=True)
+            background=BackgroundTask(
+                shutil.rmtree,
+                temp_dir,
+                ignore_errors=True
+            )
         )
 
+        temp_dir = None
+        return response
+
     except HTTPException:
-        shutil.rmtree(temp_dir, ignore_errors=True)
         raise
     except subprocess.TimeoutExpired:
-        shutil.rmtree(temp_dir, ignore_errors=True)
-        raise HTTPException(status_code=504, detail="Video processing timed out.")
+        raise HTTPException(
+            status_code=504,
+            detail="Audio analysis timed out."
+        )
     except Exception:
-        shutil.rmtree(temp_dir, ignore_errors=True)
-        raise HTTPException(status_code=500, detail="Automatic clipping failed.")
+        raise HTTPException(
+            status_code=500,
+            detail="Automatic clipping failed."
+        )
     finally:
-        video.close()
-
-
+        video.file.close()
+        if temp_dir:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+                
