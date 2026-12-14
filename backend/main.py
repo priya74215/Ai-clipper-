@@ -31,7 +31,7 @@ def health():
 
 
 @app.post("/clip")
-async def create_clip(
+def create_clip(
     video: UploadFile = File(...),
     mode: str = Form("Manual"),
     start: float = Form(0),
@@ -121,10 +121,11 @@ async def create_clip(
         shutil.rmtree(temp_dir, ignore_errors=True)
         raise
 
-    finally:
-        await video.close()
+
+        finally:
+    video.close()
 @app.post("/auto-clip")
-async def automatic_clips(
+def automatic_clips(
     video: UploadFile = File(...),
     video_format: str = Form("9:16"),
     clip_count: int = Form(5)
@@ -267,6 +268,6 @@ async def automatic_clips(
         shutil.rmtree(temp_dir, ignore_errors=True)
         raise HTTPException(status_code=500, detail="Automatic clipping failed.")
     finally:
-        await video.close()
+        video.close()
 
 
