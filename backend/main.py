@@ -122,8 +122,8 @@ def create_clip(
         raise
 
 
-        finally:
-    video.close()
+            finally:
+        video.close()
 @app.post("/auto-clip")
 def automatic_clips(
     video: UploadFile = File(...),
