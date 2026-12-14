@@ -115,9 +115,7 @@ def create_clip(
         raise HTTPException(
             status_code=504,
             detail="Video processing timed out."
-        )
-
-            except Exception:
+except Exception:
         shutil.rmtree(temp_dir, ignore_errors=True)
         raise
     finally:
