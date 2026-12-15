@@ -105,8 +105,10 @@ def get_gemini_highlights(audio_path, duration, clip_count, clip_length):
     api_key = os.getenv("GEMINI_API_KEY")
 
     if not api_key:
+        logger.error("GEMINI_API_KEY is missing!")
         return None
 
+    logger.info("Gemini API key found. Starting Gemini analysis.")
     client = None
     uploaded = None
 
@@ -114,7 +116,7 @@ def get_gemini_highlights(audio_path, duration, clip_count, clip_length):
         client = genai.Client(api_key=api_key)
 
         uploaded = client.files.upload(file=audio_path)
-
+        logger.info("Audio uploaded to Gemini successfully.")
         for _ in range(30):
             state = getattr(uploaded.state, "name", str(uploaded.state))
             state = state.upper()
@@ -155,6 +157,7 @@ def get_gemini_highlights(audio_path, duration, clip_count, clip_length):
             contents=[uploaded, prompt],
             config={"response_mime_type": "application/json"}
         )
+        logger.info("Gemini response received successfully.")
 
         if not response.text:
             return None
@@ -483,6 +486,11 @@ def automatic_clips(
 
             if gemini_selected is not None:
                 selected = gemini_selected
+                logger.info("Gemini AI highlights selected successfully.")
+            else:
+                logger.warning("Gemini highlights unavailable. Using fallback.")
+        else:
+            logger.warning("Gemini audio preparation failed. Using fallback.")
 
         for index, start in enumerate(selected, 1):
             output = os.path.join(
