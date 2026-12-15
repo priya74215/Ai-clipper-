@@ -6,6 +6,8 @@ import subprocess
 import zipfile
 import array
 import statistics
+import json
+from google import genai
 
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -93,6 +95,55 @@ def get_duration(path):
         )
 
     return duration
+
+def get_gemini_highlights(audio_path, duration, clip_count, clip_length):
+    api_key = os.getenv("GEMINI_API_KEY")
+
+    if not api_key:
+        return None
+
+    client = genai.Client(api_key=api_key)
+    uploaded = client.files.upload(file=audio_path)
+
+    prompt = f"""
+    Listen to this audio and identify meaningful highlights.
+    Video duration: {duration} seconds.
+    Number of clips: {clip_count}.
+    Clip duration: {clip_length} seconds.
+
+    Return only JSON:
+    {{
+      "highlights": [
+        {{"start": 10, "reason": "Interesting statement"}}
+      ]
+    }}
+
+    Return exactly {clip_count} highlights.
+    """
+
+    response = client.models.generate_content(
+        model="gemini-2.5-flash",
+        contents=[uploaded, prompt],
+        config={"response_mime_type": "application/json"}
+    )
+
+    data = json.loads(response.text)
+    selected = []
+
+    for item in data.get("highlights", []):
+        start = float(item["start"])
+
+        if 0 <= start <= duration - clip_length:
+            if all(abs(start - old) >= clip_length for old in selected):
+                selected.append(start)
+
+        if len(selected) == clip_count:
+            break
+
+    if len(selected) != clip_count:
+        return None
+
+    return sorted(selected)
 
 
 def create_video(input_path, output_path, start, length, video_format):
