@@ -2,17 +2,22 @@
 import os
 import shutil
 import tempfile
+import logging
 import subprocess
 import zipfile
 import array
 import statistics
 import json
+import time
+
 from google import genai
 
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from starlette.background import BackgroundTask
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
 app = FastAPI(title="AI Clipper API", version="2.0.0")
 
@@ -102,48 +107,92 @@ def get_gemini_highlights(audio_path, duration, clip_count, clip_length):
     if not api_key:
         return None
 
-    client = genai.Client(api_key=api_key)
-    uploaded = client.files.upload(file=audio_path)
+    client = None
+    uploaded = None
 
-    prompt = f"""
-    Listen to this audio and identify meaningful highlights.
-    Video duration: {duration} seconds.
-    Number of clips: {clip_count}.
-    Clip duration: {clip_length} seconds.
+    try:
+        client = genai.Client(api_key=api_key)
 
-    Return only JSON:
-    {{
-      "highlights": [
-        {{"start": 10, "reason": "Interesting statement"}}
-      ]
-    }}
+        uploaded = client.files.upload(file=audio_path)
 
-    Return exactly {clip_count} highlights.
-    """
+        for _ in range(30):
+            state = getattr(uploaded.state, "name", str(uploaded.state))
+            state = state.upper()
 
-    response = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=[uploaded, prompt],
-        config={"response_mime_type": "application/json"}
-    )
+            if state == "ACTIVE":
+                break
 
-    data = json.loads(response.text)
-    selected = []
+            if state == "FAILED":
+                return None
 
-    for item in data.get("highlights", []):
-        start = float(item["start"])
+            time.sleep(3)
+            uploaded = client.files.get(name=uploaded.name)
+        else:
+            return None
 
-        if 0 <= start <= duration - clip_length:
-            if all(abs(start - old) >= clip_length for old in selected):
-                selected.append(start)
+        prompt = f"""
+        Listen to this audio and identify meaningful highlights.
 
-        if len(selected) == clip_count:
-            break
+        Total audio duration: {duration} seconds.
+        Number of clips: {clip_count}.
+        Each clip duration: {clip_length} seconds.
 
-    if len(selected) != clip_count:
+        Choose interesting and meaningful moments.
+        Avoid choosing only loud moments.
+
+        Return only valid JSON:
+        {{
+          "highlights": [
+            {{"start": 10, "reason": "Interesting statement"}}
+          ]
+        }}
+
+        Return exactly {clip_count} highlights.
+        """
+
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=[uploaded, prompt],
+            config={"response_mime_type": "application/json"}
+        )
+
+        if not response.text:
+            return None
+
+        data = json.loads(response.text)
+        selected = []
+
+        for item in data.get("highlights", []):
+            if not isinstance(item, dict):
+                continue
+
+            start = float(item["start"])
+
+            if 0 <= start <= duration - clip_length:
+                if all(
+                    abs(start - old) >= clip_length
+                    for old in selected
+                ):
+                    selected.append(start)
+
+            if len(selected) == clip_count:
+                break
+
+        if len(selected) != clip_count:
+            return None
+
+        return sorted(selected)
+
+    except Exception as e:
+        logger.exception("Gemini highlight generation failed: %s", e)
         return None
 
-    return sorted(selected)
+    finally:
+        if client and uploaded:
+            try:
+                client.files.delete(name=uploaded.name)
+            except Exception:
+                pass
 
 
 def create_video(input_path, output_path, start, length, video_format):
@@ -363,7 +412,7 @@ def automatic_clips(
         ranked = sorted(scores, key=lambda item: item[1], reverse=True)
 
         clip_length = min(30.0, duration / clip_count)
-        selected = []
+        fallback_selected = []
 
         for moment, score in ranked:
             if score < average * 1.2:
@@ -379,21 +428,62 @@ def automatic_clips(
 
             if all(
                 abs(start - previous) >= clip_length
-                for previous in selected
+                for previous in fallback_selected
             ):
-                selected.append(start)
+                fallback_selected.append(start)
 
-            if len(selected) >= clip_count:
+            if len(fallback_selected) >= clip_count:
                 break
 
-        if len(selected) < clip_count:
+        if len(fallback_selected) < clip_count:
             if clip_count == 1:
-                selected = [0.0]
+                fallback_selected = [0.0]
             else:
-                selected = [
+                fallback_selected = [
                     index * (duration - clip_length) / (clip_count - 1)
                     for index in range(clip_count)
                 ]
+
+        audio_path = os.path.join(temp_dir, "gemini_audio.mp3")
+
+        try:
+            gemini_audio_result = subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-v", "error",
+                    "-i", input_path,
+                    "-vn",
+                    "-ac", "1",
+                    "-ar", "16000",
+                    "-b:a", "64k",
+                    audio_path
+                ],
+                capture_output=True,
+                timeout=180
+            )
+        except subprocess.TimeoutExpired:
+            gemini_audio_result = None
+
+        selected = fallback_selected
+
+
+
+        if (
+            gemini_audio_result is not None
+            and gemini_audio_result.returncode == 0
+            and os.path.isfile(audio_path)
+        ):
+            gemini_selected = get_gemini_highlights(
+                audio_path,
+                duration,
+                clip_count,
+                clip_length
+            )
+
+            if gemini_selected is not None:
+                selected = gemini_selected
+
         for index, start in enumerate(selected, 1):
             output = os.path.join(
                 clips_dir,
