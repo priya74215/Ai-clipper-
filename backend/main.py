@@ -308,36 +308,27 @@ def automatic_clips(
                 detail="Could not analyze audio."
             )
 
-        average = statistics.mean(score for _, score in scores)
-        ranked = sorted(scores, key=lambda item: item[1], reverse=True)
+clip_length = duration / clip_count
+selected = []
 
-        clip_length = min(30, duration)
-        selected = []
+for index in range(clip_count):
+    section_start = index * clip_length
+    section_end = section_start + clip_length
 
-        for moment, score in ranked:
-            if score < average * 1.2:
-                continue
+    section_scores = [
+        (moment, score)
+        for moment, score in scores
+        if section_start <= moment < section_end
+    ]
 
-            start = max(
-                0,
-                min(
-                    moment + 1.5 - clip_length / 2,
-                    duration - clip_length
-                )
-            )
+    if section_scores:
+        moment, _ = max(section_scores, key=lambda item: item[1])
+        start = moment + 1.5 - clip_length / 2
+        start = max(section_start, min(start, section_end - clip_length))
+    else:
+        start = section_start
 
-            if all(
-                abs(start - previous) >= clip_length
-                for previous in selected
-            ):
-                selected.append(start)
-
-            if len(selected) >= clip_count:
-                break
-
-        if not selected:
-            selected = [max(0, (duration - clip_length) / 2)]
-
+    selected.append(start)
         for index, start in enumerate(selected, 1):
             output = os.path.join(
                 clips_dir,
