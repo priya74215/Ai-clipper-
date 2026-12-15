@@ -102,6 +102,7 @@ def get_duration(path):
 
     return duration
 
+
 def get_gemini_highlights(audio_path, duration, clip_count, clip_length):
 
     if (
@@ -122,6 +123,7 @@ def get_gemini_highlights(audio_path, duration, clip_count, clip_length):
         return None
 
     logger.info("Gemini API key found. Starting Gemini analysis.")
+
     client = None
     uploaded = None
 
@@ -130,6 +132,7 @@ def get_gemini_highlights(audio_path, duration, clip_count, clip_length):
 
         uploaded = client.files.upload(file=audio_path)
         logger.info("Audio uploaded to Gemini successfully.")
+
         for _ in range(30):
             state = getattr(uploaded.state, "name", str(uploaded.state))
             state = state.upper()
@@ -138,31 +141,45 @@ def get_gemini_highlights(audio_path, duration, clip_count, clip_length):
                 break
 
             if state == "FAILED":
+                logger.error("Gemini audio processing failed.")
                 return None
 
             time.sleep(3)
             uploaded = client.files.get(name=uploaded.name)
         else:
+            logger.error("Gemini audio processing timed out.")
             return None
 
         prompt = f"""
-        Listen to this audio and identify meaningful highlights.
+        Listen carefully to this audio and identify meaningful highlights.
 
         Total audio duration: {duration} seconds.
-        Number of clips: {clip_count}.
-        Each clip duration: {clip_length} seconds.
+        Required number of clips: {clip_count}.
+        Duration of each clip: {clip_length} seconds.
 
-        Choose interesting and meaningful moments.
-        Avoid choosing only loud moments.
+        Find up to {clip_count * 3} candidate highlights.
+        Prefer meaningful statements, interesting discussions,
+        important explanations, and engaging moments.
 
-        Return only valid JSON:
+        Avoid selecting moments only because they are loud.
+
+        IMPORTANT:
+        - Start must be a numeric number of seconds.
+        - Start is measured from the beginning of the audio.
+        - Do not return timestamps in MM:SS format.
+        - Every start must allow a complete clip of {clip_length} seconds.
+        - Return candidates in order of importance.
+        - Return JSON only.
+
+        Required JSON structure:
         {{
-          "highlights": [
-            {{"start": 10, "reason": "Interesting statement"}}
-          ]
+            "highlights": [
+                {{
+                    "start": 10.0,
+                    "reason": "Interesting statement"
+                }}
+            ]
         }}
-
-        Return exactly {clip_count} highlights.
         """
 
         response = client.models.generate_content(
@@ -170,6 +187,7 @@ def get_gemini_highlights(audio_path, duration, clip_count, clip_length):
             contents=[uploaded, prompt],
             config={"response_mime_type": "application/json"}
         )
+
         logger.info("Gemini response received successfully.")
 
         if not response.text:
@@ -189,32 +207,55 @@ def get_gemini_highlights(audio_path, duration, clip_count, clip_length):
             return None
 
         selected = []
+        valid_count = 0
 
         for item in highlights:
+
             if not isinstance(item, dict):
                 continue
 
             try:
-                start = float(item["start"])
-            except (KeyError, TypeError, ValueError):
+                start = float(item.get("start"))
+            except (TypeError, ValueError):
                 continue
 
             if not math.isfinite(start):
                 continue
 
-            if 0 <= start <= duration - clip_length:
-                if all(
-                    abs(start - old) >= clip_length
-                    for old in selected
-                ):
-                    selected.append(start)
+            if start < -0.05 or start > duration - clip_length + 0.05:
+                continue
 
-            if len(selected) == clip_count:
+            start = max(
+                0.0,
+                min(start, duration - clip_length)
+            )
+
+            valid_count += 1
+
+            if all(
+                abs(start - old) >= clip_length - 0.05
+                for old in selected
+            ):
+                selected.append(start)
+
+            if len(selected) >= clip_count:
                 break
 
+        logger.info(
+            "Gemini highlights: received=%d, valid=%d, selected=%d, required=%d",
+            len(highlights),
+            valid_count,
+            len(selected),
+            clip_count
+        )
+
         if len(selected) != clip_count:
-            logger.warning("Gemini returned insufficient valid highlights.")
+            logger.warning(
+                "Gemini returned insufficient non-overlapping highlights."
+            )
             return None
+
+        logger.info("Gemini AI highlights selected successfully.")
 
         return sorted(selected)
 
@@ -227,7 +268,8 @@ def get_gemini_highlights(audio_path, duration, clip_count, clip_length):
             try:
                 client.files.delete(name=uploaded.name)
             except Exception:
-                pass
+                logger.warning("Could not delete temporary Gemini audio file.")
+                
 
 
 def create_video(input_path, output_path, start, length, video_format):
