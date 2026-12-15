@@ -8,6 +8,7 @@ import zipfile
 import array
 import statistics
 import json
+import math
 import time
 
 from google import genai
@@ -93,7 +94,7 @@ def get_duration(path):
             detail="Invalid video duration."
         )
 
-    if duration <= 0:
+    if not math.isfinite(duration) or duration <= 0:
         raise HTTPException(
             status_code=400,
             detail="Invalid video duration."
@@ -102,6 +103,18 @@ def get_duration(path):
     return duration
 
 def get_gemini_highlights(audio_path, duration, clip_count, clip_length):
+
+    if (
+        not math.isfinite(duration)
+        or not math.isfinite(clip_length)
+        or duration <= 0
+        or clip_length <= 0
+        or clip_count < 1
+        or clip_length > duration
+    ):
+        logger.error("Invalid Gemini highlight parameters.")
+        return None
+
     api_key = os.getenv("GEMINI_API_KEY")
 
     if not api_key:
@@ -153,23 +166,41 @@ def get_gemini_highlights(audio_path, duration, clip_count, clip_length):
         """
 
         response = client.models.generate_content(
-            model="gemini-2.5-flash",
+            model="gemini-3.5-flash-lite",
             contents=[uploaded, prompt],
             config={"response_mime_type": "application/json"}
         )
         logger.info("Gemini response received successfully.")
 
         if not response.text:
+            logger.warning("Gemini returned an empty response.")
             return None
 
         data = json.loads(response.text)
+
+        if not isinstance(data, dict):
+            logger.warning("Invalid Gemini JSON structure.")
+            return None
+
+        highlights = data.get("highlights")
+
+        if not isinstance(highlights, list):
+            logger.warning("Gemini highlights list is missing.")
+            return None
+
         selected = []
 
-        for item in data.get("highlights", []):
+        for item in highlights:
             if not isinstance(item, dict):
                 continue
 
-            start = float(item["start"])
+            try:
+                start = float(item["start"])
+            except (KeyError, TypeError, ValueError):
+                continue
+
+            if not math.isfinite(start):
+                continue
 
             if 0 <= start <= duration - clip_length:
                 if all(
@@ -182,6 +213,7 @@ def get_gemini_highlights(audio_path, duration, clip_count, clip_length):
                 break
 
         if len(selected) != clip_count:
+            logger.warning("Gemini returned insufficient valid highlights.")
             return None
 
         return sorted(selected)
@@ -412,10 +444,19 @@ def automatic_clips(
             )
 
         average = statistics.mean(score for _, score in scores)
-        ranked = sorted(scores, key=lambda item: item[1], reverse=True)
+
+        if average <= 0:
+            ranked = []
+        else:
+            ranked = sorted(
+                scores,
+                key=lambda item: item[1],
+                reverse=True
+            )
 
         clip_length = min(30.0, duration / clip_count)
         fallback_selected = []
+
 
         for moment, score in ranked:
             if score < average * 1.2:
